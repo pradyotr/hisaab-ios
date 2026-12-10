@@ -6,8 +6,8 @@ import Foundation
 /// - The full SMS is kept for `Ledger.fullSMSRetention`. That is long enough to check how it was parsed and
 ///   to catch duplicates (they arrive within minutes).
 /// - After that, every run of digits is replaced with "*". This removes balances, amounts, account, card,
-///   phone and reference numbers. The words stay, because category learning (`FeatureGroup.smsWord`) and
-///   `Spend.method` read them, and neither uses digits.
+///   phone and reference numbers. The words stay, because `Spend.method` (and the legacy learning model's
+///   `FeatureGroup.smsWord`) read them, and neither uses digits.
 /// - The parsed fields (amount, merchant, card, ref) are kept. The budget and the reversal / card bill
 ///   matching need them.
 /// - SMS that were not logged as an entry (OTPs, personal messages, promotions) are never stored.

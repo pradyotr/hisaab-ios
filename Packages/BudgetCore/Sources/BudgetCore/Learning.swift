@@ -1,25 +1,43 @@
 import Foundation
 
-/// Feature families, each with its own importance in the score.
+/// Feature families. How much each counts is set by the `LearningModel`.
 enum FeatureGroup: String, CaseIterable, Sendable {
     case merchant, merchantWord, merchantAmount, upiHandle
+    case token, concept, parentConcept
     case amount, exactAmount
     case method, card
     case weekday, weekend, hour, dayOfMonth, partOfMonth, cycleDay
     case smsWord
+}
 
-    var weight: Double {
-        switch self {
-        case .merchant: return 3
-        case .merchantAmount: return 2.5
-        case .exactAmount: return 1.5
-        case .merchantWord, .amount: return 1
-        case .hour: return 0.75
-        case .upiHandle, .method, .card, .weekday, .dayOfMonth: return 0.5
-        case .weekend, .partOfMonth, .cycleDay: return 0.25
-        case .smsWord: return 0.15
-        }
+/// Which features the model reads and how much each counts.
+struct LearningModel: Sendable {
+    /// Read the merchant name as words and meanings (`MerchantText`), and use its merchant key.
+    /// When false, the name is one opaque string, as before December 2026.
+    var semantic: Bool
+    var weights: [FeatureGroup: Double]
+    /// Naive Bayes is overconfident because its features overlap. A higher temperature softens that.
+    var temperature: Double = 3
+
+    func weight(_ group: FeatureGroup) -> Double { weights[group] ?? 0 }
+
+    func merchantKey(_ entry: Spend) -> String? {
+        semantic ? entry.merchantKey : MerchantText.legacyKey(entry.merchant)
     }
+
+    /// The model up to December 2026: the merchant name as one string, every SMS word.
+    static let legacy = LearningModel(semantic: false, weights: [
+        .merchant: 3, .merchantAmount: 2.5, .exactAmount: 1.5, .merchantWord: 1, .amount: 1, .hour: 0.75,
+        .upiHandle: 0.5, .method: 0.5, .card: 0.5, .weekday: 0.5, .dayOfMonth: 0.5,
+        .weekend: 0.25, .partOfMonth: 0.25, .cycleDay: 0.25, .smsWord: 0.15,
+    ])
+
+    /// Merchant words and meanings, so synonyms ("petrol pump", "filling station") share what was learned.
+    static let current = LearningModel(semantic: true, weights: [
+        .merchant: 3, .merchantAmount: 1.5, .exactAmount: 1.5, .token: 1, .concept: 2, .parentConcept: 1,
+        .amount: 1, .hour: 0.75, .upiHandle: 0.5, .method: 0.5, .card: 0.5, .weekday: 0.5, .dayOfMonth: 0.5,
+        .weekend: 0.25, .partOfMonth: 0.25, .cycleDay: 0.25,
+    ])
 }
 
 struct LearningFeature: Hashable, Sendable {
@@ -28,9 +46,12 @@ struct LearningFeature: Hashable, Sendable {
 }
 
 enum FeatureExtractor {
-    static func features(of entry: Spend, calendar: Calendar, cycleStartDay: Int) -> [LearningFeature] {
+    static func features(of entry: Spend, calendar: Calendar, cycleStartDay: Int,
+                         model: LearningModel = .current) -> [LearningFeature] {
         var result: [LearningFeature] = []
-        func add(_ group: FeatureGroup, _ value: String) { result.append(LearningFeature(group: group, value: value)) }
+        func add(_ group: FeatureGroup, _ value: String) {
+            if model.weight(group) > 0 { result.append(LearningFeature(group: group, value: value)) }
+        }
 
         let amount = max(entry.amount.doubleValue, 0.01)
         // Two overlapping buckets, so amounts near a bucket edge still share one with their neighbours.
@@ -39,12 +60,22 @@ enum FeatureExtractor {
         add(.amount, "b\(Int((scaled + 0.5).rounded(.down)))")
         add(.exactAmount, "\(entry.amount)")
 
-        if let key = entry.merchantKey {
+        if let key = model.merchantKey(entry) {
             add(.merchant, key)
-            for word in key.split(separator: " ") where word.count >= 3 { add(.merchantWord, String(word)) }
+            if !model.semantic {
+                for word in key.split(separator: " ") where word.count >= 3 { add(.merchantWord, String(word)) }
+            }
             // Together, because one recipient can mean different things at different amounts.
             let coarse = Int((log(amount) / log(3)).rounded(.down))
             add(.merchantAmount, "\(key)|\(coarse)")
+        }
+        if model.semantic {
+            let analysis = MerchantText.analyze(entry.merchant)
+            for token in Set(analysis.tokens) where token.count >= 3 && !token.allSatisfy(\.isNumber) {
+                add(.token, token)
+            }
+            for concept in analysis.concepts { add(.concept, concept) }
+            for parent in analysis.parentConcepts { add(.parentConcept, parent) }
         }
         if let merchant = entry.merchant, let at = merchant.firstIndex(of: "@") {
             add(.upiHandle, merchant[merchant.index(after: at)...].lowercased())
@@ -79,9 +110,12 @@ enum FeatureExtractor {
 /// Weighted Naive Bayes. Works from counts, needs little data and accepts new labels at any time.
 /// Generic, so any decision the app learns can use it.
 struct NaiveBayesLearner<Label: Hashable & Sendable>: Sendable {
-    /// Naive Bayes is overconfident because its features overlap. A higher temperature softens that.
-    static var temperature: Double { 3 }
     private static var smoothing: Double { 0.5 }
+    private let model: LearningModel
+
+    init(model: LearningModel) {
+        self.model = model
+    }
 
     private var labels: [Label] = []
     private var labelWeight: [Label: Double] = [:]
@@ -112,9 +146,9 @@ struct NaiveBayesLearner<Label: Hashable & Sendable>: Sendable {
                 let count = featureWeight[label]?[feature] ?? 0
                 let groupTotal = groupWeight[label]?[feature.group] ?? 0
                 let distinct = Double(groupValues[feature.group]?.count ?? 1)
-                score += feature.group.weight * log((count + smoothing) / (groupTotal + smoothing * distinct))
+                score += model.weight(feature.group) * log((count + smoothing) / (groupTotal + smoothing * distinct))
             }
-            return score / Self.temperature
+            return score / model.temperature
         }
         let best = scores.max() ?? 0
         let relative = scores.map { exp($0 - best) }
@@ -185,14 +219,26 @@ struct CategoryPredictor: Sendable {
         let merchantKey: String?
         let features: [LearningFeature]
         let isCorrection: Bool
+        let mayBeCardBill: Bool
+    }
+
+    /// Whether the card bill category may be suggested for this entry: a spend paid to a bank or card
+    /// ("SBI Card", "Axis Bank"), or whose SMS mentions a credit card or card bill. A train ticket or a phone
+    /// bill never is, even when the amounts and times look alike.
+    static func mayBeCardBill(_ entry: Spend) -> Bool {
+        guard entry.kind == .spend else { return false }
+        if MerchantText.analyze(entry.merchant).concepts.contains("bank") { return true }
+        return RX.matches(#"credit\s*card|card\s*(bill|payment|dues)"#, entry.rawText ?? "")
     }
 
     private let samples: [Sample]
     private let calendar: Calendar
     private let cycleStartDay: Int
+    let model: LearningModel
 
-    init(ledger: Ledger, calendar: Calendar) {
+    init(ledger: Ledger, calendar: Calendar, model: LearningModel = .current) {
         self.calendar = calendar
+        self.model = model
         let startDay = ledger.config?.cycleStartDay ?? 1
         self.cycleStartDay = startDay
         let valid = Set(ledger.categories.map(\.id))
@@ -200,9 +246,10 @@ struct CategoryPredictor: Sendable {
             guard entry.sources.category == .user, let label = entry.categoryID, valid.contains(label) else { return nil }
             // A correction means the app assigned something wrong. Choosing past a mere suggestion is an ordinary label.
             let wrongAssignment = entry.prediction.map { $0.autoAssign && $0.candidates.first?.categoryID != label } ?? false
-            return Sample(id: entry.id, label: label, date: entry.date, merchantKey: entry.merchantKey,
-                          features: FeatureExtractor.features(of: entry, calendar: calendar, cycleStartDay: startDay),
-                          isCorrection: wrongAssignment)
+            return Sample(id: entry.id, label: label, date: entry.date, merchantKey: model.merchantKey(entry),
+                          features: FeatureExtractor.features(of: entry, calendar: calendar, cycleStartDay: startDay,
+                                                              model: model),
+                          isCorrection: wrongAssignment, mayBeCardBill: Self.mayBeCardBill(entry))
         }
         .sorted { $0.date < $1.date }
     }
@@ -210,22 +257,29 @@ struct CategoryPredictor: Sendable {
     var labelCount: Int { samples.count }
 
     func predict(_ entry: Spend) -> CategoryPrediction? {
-        let features = FeatureExtractor.features(of: entry, calendar: calendar, cycleStartDay: cycleStartDay)
-        return predict(entry, features: features, training: samples.filter { $0.id != entry.id })
+        let features = FeatureExtractor.features(of: entry, calendar: calendar, cycleStartDay: cycleStartDay, model: model)
+        return predict(date: entry.date, merchant: entry.merchant, key: model.merchantKey(entry), features: features,
+                       mayBeCardBill: Self.mayBeCardBill(entry), training: samples.filter { $0.id != entry.id })
     }
 
-    private func predict(_ entry: Spend, features: [LearningFeature], training: [Sample]) -> CategoryPrediction? {
+    private func predict(date: Date, merchant: String?, key: String?, features: [LearningFeature],
+                         mayBeCardBill: Bool, training: [Sample]) -> CategoryPrediction? {
         guard !training.isEmpty else { return nil }
-        var learner = NaiveBayesLearner<UUID>()
+        var learner = NaiveBayesLearner<UUID>(model: model)
         for sample in training {
-            let age = abs(entry.date.timeIntervalSince(sample.date))
+            let age = abs(date.timeIntervalSince(sample.date))
             let weight = pow(0.5, age / Self.halfLife) * (sample.isCorrection ? Self.correctionWeight : 1)
             learner.add(sample.features, label: sample.label, weight: weight)
         }
-        let ranked = learner.rank(features)
+        var ranked = learner.rank(features)
+        if !mayBeCardBill {
+            // The rest share the bill's confidence, so they still add up to 1.
+            ranked.removeAll { $0.label == SpendCategory.creditCardBillID }
+            let total = ranked.reduce(0) { $0 + $1.confidence }
+            if total > 0 { ranked = ranked.map { (label: $0.label, confidence: $0.confidence / total) } }
+        }
         guard let top = ranked.first else { return nil }
 
-        let key = entry.merchantKey
         let sameMerchant = key == nil ? [] : training.filter { $0.merchantKey == key }
         let enough = training.count >= Self.minimumLabels
         let autoAssign: Bool
@@ -240,29 +294,48 @@ struct CategoryPredictor: Sendable {
             reason = "Based on similar amounts and times"
         } else {
             let matching = sameMerchant.filter { $0.label == top.label }.count
-            reason = "\(matching) of \(sameMerchant.count) past \(entry.merchant ?? "similar") spends"
+            reason = "\(matching) of \(sameMerchant.count) past \(merchant ?? "similar") spends"
         }
         let candidates = ranked.prefix(3).map { CategoryCandidate(categoryID: $0.label, confidence: $0.confidence) }
         return CategoryPrediction(candidates: Array(candidates), reason: reason, autoAssign: autoAssign)
     }
 
+    /// One label of the replay: what the model guessed from the labels before it.
+    struct ReplayRecord: Sendable {
+        let id: UUID
+        let label: UUID
+        let prediction: CategoryPrediction
+        /// Earlier labels with the same merchant key.
+        let sameMerchantLabels: Int
+    }
+
     /// Predicts the latest `limit` labels, each using only the labels before it.
+    func replayRecords(limit: Int = 200) -> [ReplayRecord] {
+        guard samples.count > 1 else { return [] }
+        var records: [ReplayRecord] = []
+        for index in max(1, samples.count - limit)..<samples.count {
+            let sample = samples[index]
+            let training = Array(samples[..<index])
+            guard let prediction = predict(date: sample.date, merchant: sample.merchantKey, key: sample.merchantKey,
+                                           features: sample.features, mayBeCardBill: sample.mayBeCardBill,
+                                           training: training) else { continue }
+            let same = sample.merchantKey == nil ? 0 : training.filter { $0.merchantKey == sample.merchantKey }.count
+            records.append(ReplayRecord(id: sample.id, label: sample.label, prediction: prediction, sameMerchantLabels: same))
+        }
+        return records
+    }
+
     func replay(limit: Int = 200) -> CategoryReplayResult {
         var result = CategoryReplayResult()
         result.labels = samples.count
-        guard samples.count > 1 else { return result }
-        for index in max(1, samples.count - limit)..<samples.count {
-            let sample = samples[index]
-            // Only the fields the prediction reads: the date and the merchant.
-            let probe = Spend(amount: 1, date: sample.date, merchant: sample.merchantKey)
-            guard let prediction = predict(probe, features: sample.features, training: Array(samples[..<index])) else { continue }
-            let ids = prediction.candidates.map(\.categoryID)
+        for record in replayRecords(limit: limit) {
+            let ids = record.prediction.candidates.map(\.categoryID)
             result.tested += 1
-            if ids.first == sample.label { result.topCorrect += 1 }
-            if ids.contains(sample.label) { result.topThreeCorrect += 1 }
-            if prediction.autoAssign {
+            if ids.first == record.label { result.topCorrect += 1 }
+            if ids.contains(record.label) { result.topThreeCorrect += 1 }
+            if record.prediction.autoAssign {
                 result.autoAssigned += 1
-                if ids.first == sample.label { result.autoCorrect += 1 }
+                if ids.first == record.label { result.autoCorrect += 1 }
             }
         }
         return result

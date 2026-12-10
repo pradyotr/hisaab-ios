@@ -70,6 +70,19 @@ struct ParserPlaygroundView: View {
                         LabeledContent("Ignored", value: reason)
                     }
                 }
+                if let merchant = result.parsed?.merchant {
+                    let analysis = MerchantText.analyze(merchant)
+                    Section {
+                        LabeledContent("Words", value: analysis.tokens.isEmpty ? "—" : analysis.tokens.joined(separator: " · "))
+                        LabeledContent("Merchant key", value: analysis.key ?? "—")
+                        LabeledContent("Meaning", value: analysis.concepts.isEmpty ? "—" : analysis.concepts.joined(separator: ", "))
+                        LabeledContent("Broader", value: analysis.parentConcepts.isEmpty ? "—" : analysis.parentConcepts.joined(separator: ", "))
+                    } header: {
+                        Text("How categories read the merchant")
+                    } footer: {
+                        Text("Merchants with the same meaning share what you taught the app, e.g. a petrol pump and a filling station.")
+                    }
+                }
                 Section {
                     Button("Log it (like the automation)") {
                         lastOutcome = (try? LogBankSMSIntent.process(message: text, at: Date())) ?? "Save failed"
